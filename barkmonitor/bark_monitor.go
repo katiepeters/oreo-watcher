@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
+	"math/rand/v2"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -125,14 +126,15 @@ type completedSession struct {
 	Warn2Fired        bool
 	SecsAfterLastWarn float64 // seconds from last warning to session end; small = warning was effective
 	ClassifyErrors    int     // classification failures during the session
-	// WarningSound is which sound the session's warnings played: a
-	// warningClips name, "custom" for a configured override file, or
-	// "fallback" if the picked clip couldn't be produced.
+	// WarningSound is what the session's first warning played: "voice" for a
+	// phrase in the owner's voice, "custom" for a configured override file, or
+	// "leave_it" for the built-in recording.
 	WarningSound string
-	// Warn1/Warn2ClipOffsetSec are where in the clip each warning's section
-	// started, so effectiveness can also be compared across parts of a clip.
-	Warn1ClipOffsetSec float64
-	Warn2ClipOffsetSec float64
+	// Warn1/Warn2Phrase identify the voice phrase each warning played
+	// (template and lines), so effectiveness can be compared per phrase.
+	// Empty when that warning wasn't a voice phrase.
+	Warn1Phrase string
+	Warn2Phrase string
 	// WarningsCancelled is true if someone cancelled the session's warnings,
 	// so its timing says nothing about how well the warning sound worked.
 	WarningsCancelled bool
@@ -201,13 +203,11 @@ type barkMonitor struct {
 	// cleared on session end, so onGoodJob (which fires shortly after) still
 	// picks the right dog's sound.
 	sessionDogs []string
-	// sessionWarnClip is the rotation clip picked at session start; both
-	// warnings in the session play a section of it. warningSound and the
-	// offsets record what actually played, for the session reading.
-	sessionWarnClip    warningClip
-	warningSound       string
-	warn1ClipOffsetSec float64
-	warn2ClipOffsetSec float64
+	// warningSound and the phrases record what each warning actually played,
+	// for the session reading.
+	warningSound string
+	warn1Phrase  string
+	warn2Phrase  string
 
 	// Continuous recording state (nil when not in a session).
 	recordCancel   context.CancelFunc
@@ -228,6 +228,11 @@ type barkMonitor struct {
 	pending   *completedSession
 	closed    chan struct{}
 	closeOnce sync.Once
+
+	// voice holds the owner's recorded voice takes locally; nil when the cloud client isn't available.
+	voice *voiceLibrary
+	// phrases picks which voice phrase each warning plays; its history persists next to the takes.
+	phrases *phrasePicker
 }
 
 func newBarkMonitor(ctx context.Context, deps resource.Dependencies, conf resource.Config, logger logging.Logger) (sensor.Sensor, error) {
@@ -380,7 +385,7 @@ func newBarkMonitor(ctx context.Context, deps resource.Dependencies, conf resour
 	name := conf.ResourceName()
 	cache.RegisterConsumer(name)
 
-	return &barkMonitor{
+	b := &barkMonitor{
 		Named:               name.AsNamed(),
 		dataClient:          dataClient,
 		partID:              partID,
@@ -403,7 +408,47 @@ func newBarkMonitor(ctx context.Context, deps resource.Dependencies, conf resour
 		actionDur:           time.Duration(float64(time.Second) * actionSec),
 		clipPad:             time.Duration(float64(time.Second) * clipPadSec),
 		closed:              make(chan struct{}),
-	}, nil
+	}
+
+	if dataClient != nil {
+		lib, err := newVoiceLibrary(voiceTakesDir(), dataClientVoiceSource{client: dataClient, partID: partID})
+		if err != nil {
+			logger.Warnw("voice takes unavailable", "error", err)
+		} else {
+			b.voice = lib
+			b.phrases = newPhrasePicker(filepath.Join(lib.dir, phraseHistoryName), rand.New(rand.NewPCG(uint64(time.Now().UnixNano()), 0)))
+			go b.runVoiceSync()
+		}
+	}
+	return b, nil
+}
+
+// runVoiceSync keeps the local voice takes current until Close: once at startup, then on an
+// interval. The app also requests a sync after each recording session through sync_voice.
+func (b *barkMonitor) runVoiceSync() {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		<-b.closed
+		cancel()
+	}()
+	ticker := time.NewTicker(voiceSyncInterval)
+	defer ticker.Stop()
+	for {
+		if res, err := b.voice.sync(ctx); err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			b.logger.Warnw("voice take sync incomplete", "error", err, "held", res.Held)
+		} else if res.Downloaded > 0 || res.Removed > 0 {
+			b.logger.Infow("voice takes synced", "downloaded", res.Downloaded, "removed", res.Removed, "held", res.Held)
+		}
+		select {
+		case <-b.closed:
+			return
+		case <-ticker.C:
+		}
+	}
 }
 
 // loadSound returns the WAV bytes at path, or fallback if path is empty.
@@ -546,11 +591,11 @@ func sessionReading(s *completedSession) map[string]interface{} {
 		"warning_sound":        s.WarningSound,
 		"warnings_cancelled":   s.WarningsCancelled,
 	}
-	if s.Warn1Fired {
-		r["warn1_clip_offset_s"] = math.Round(s.Warn1ClipOffsetSec*10) / 10
+	if s.Warn1Phrase != "" {
+		r["warn1_phrase"] = s.Warn1Phrase
 	}
-	if s.Warn2Fired {
-		r["warn2_clip_offset_s"] = math.Round(s.Warn2ClipOffsetSec*10) / 10
+	if s.Warn2Phrase != "" {
+		r["warn2_phrase"] = s.Warn2Phrase
 	}
 	return r
 }
@@ -646,11 +691,9 @@ func (b *barkMonitor) onBarkDetected(db float64, barkStart time.Time, detectedDo
 		b.warn2Played = false
 		b.warningsCancelled = false
 		b.classifyErrors = 0
-		clip := pickWarningClip()
-		b.sessionWarnClip = clip
 		b.warningSound = ""
-		b.warn1ClipOffsetSec = 0
-		b.warn2ClipOffsetSec = 0
+		b.warn1Phrase = ""
+		b.warn2Phrase = ""
 		sessionStart := b.sessionStart
 		b.sessionCamerasAllowed = b.camerasAllowed()
 		b.startRecording()
@@ -665,14 +708,14 @@ func (b *barkMonitor) onBarkDetected(db float64, barkStart time.Time, detectedDo
 			b.goodJobCancel = nil
 		}
 		go func() {
-			w := b.prepareWarning(detectedDogs, clip)
+			w := b.prepareWarning(detectedDogs, 1)
 			b.mu.Lock()
 			if b.inSession && b.sessionStart.Equal(sessionStart) {
 				b.warningSound = w.label
-				b.warn1ClipOffsetSec = w.offsetSec
+				b.warn1Phrase = w.phrase
 			}
 			b.mu.Unlock()
-			b.logger.Infow("warning 1 sound", "sound", w.label, "clip_offset_s", w.offsetSec)
+			b.logger.Infow("warning 1 sound", "sound", w.label, "phrase", w.phrase)
 			b.playPCM(context.Background(), w.pcm, w.info)
 			b.mu.Lock()
 			defer b.mu.Unlock()
@@ -719,16 +762,15 @@ func (b *barkMonitor) onSecondWarn() {
 	b.lastWarnTime = time.Now()
 	b.logger.Infof("bark session warning 2 emitted (%.0fs elapsed)", time.Since(b.sessionStart).Seconds())
 	dogs := b.sessionDogs // snapshot while holding b.mu; slice header copy is safe to read after unlock
-	clip := b.sessionWarnClip
 	sessionStart := b.sessionStart
 	go func() {
-		w := b.prepareWarning(dogs, clip)
+		w := b.prepareWarning(dogs, 2)
 		b.mu.Lock()
 		if b.inSession && b.sessionStart.Equal(sessionStart) {
-			b.warn2ClipOffsetSec = w.offsetSec
+			b.warn2Phrase = w.phrase
 		}
 		b.mu.Unlock()
-		b.logger.Infow("warning 2 sound", "sound", w.label, "clip_offset_s", w.offsetSec)
+		b.logger.Infow("warning 2 sound", "sound", w.label, "phrase", w.phrase)
 		b.playPCM(context.Background(), w.pcm, w.info)
 		b.mu.Lock()
 		defer b.mu.Unlock()
@@ -782,10 +824,10 @@ func (b *barkMonitor) onSessionEnd() {
 		SecsAfterLastWarn: endTime.Sub(b.lastWarnTime).Seconds(),
 		ClassifyErrors:    b.classifyErrors,
 
-		WarningSound:       b.warningSound,
-		Warn1ClipOffsetSec: b.warn1ClipOffsetSec,
-		Warn2ClipOffsetSec: b.warn2ClipOffsetSec,
-		WarningsCancelled:  b.warningsCancelled,
+		WarningSound:      b.warningSound,
+		Warn1Phrase:       b.warn1Phrase,
+		Warn2Phrase:       b.warn2Phrase,
+		WarningsCancelled: b.warningsCancelled,
 	}
 
 	// Stop the continuous recorder after clipPad seconds of post-roll.
@@ -952,19 +994,20 @@ func (b *barkMonitor) onGoodJob() {
 // preparedWarning is a decoded warning ready to play, plus what to record
 // about it in the session reading.
 type preparedWarning struct {
-	pcm       []byte
-	info      *rutils.AudioInfo
-	label     string  // recorded as warning_sound: a clip name, "custom", or "fallback"
-	offsetSec float64 // where in the clip this section starts; 0 for anything but MP3 clips
+	pcm    []byte
+	info   *rutils.AudioInfo
+	label  string // recorded as warning_sound: "custom", "voice", "leave_it", or a test clip name
+	phrase string // the voice phrase played, when label is "voice"
+	offset float64
 }
 
-// prepareWarning resolves the sound to play for a session warning.
-// Preference order: a configured per-dog static file (only when exactly one
-// dog was identified — a single static clip can't represent multiple dogs
-// barking together), then a configured generic default file, then the
-// session's rotation clip, then a "fallback" of the built-in "leave it"
-// recording if the rotation clip couldn't be decoded.
-func (b *barkMonitor) prepareWarning(detectedDogs []string, clip warningClip) preparedWarning {
+// prepareWarning resolves the sound for a session's first (stage 1) or
+// second (stage 2) warning. Preference order: a configured per-dog static
+// file (only when exactly one dog was identified — a single static clip
+// can't represent multiple dogs barking together), then a configured generic
+// default file, then a phrase in the owner's voice, then the built-in
+// "leave it" recording.
+func (b *barkMonitor) prepareWarning(detectedDogs []string, stage int) preparedWarning {
 	var custom []byte
 	if len(detectedDogs) == 1 {
 		custom = b.dogWarnSounds[detectedDogs[0]]
@@ -976,30 +1019,84 @@ func (b *barkMonitor) prepareWarning(detectedDogs []string, clip warningClip) pr
 		if pcm, info, err := wavToPCM(custom); err == nil {
 			return preparedWarning{pcm: pcm, info: info, label: "custom"}
 		} else {
-			b.logger.Warnw("failed to parse configured warning WAV, falling back to rotation", "error", err)
+			b.logger.Warnw("failed to parse configured warning WAV, falling back", "error", err)
 		}
 	}
 
-	switch {
-	case clip.wav != nil:
-		pcm, info, err := wavToPCM(clip.wav)
-		if err == nil {
-			return preparedWarning{pcm: pcm, info: info, label: clip.name}
-		}
-		b.logger.Warnw("failed to parse warning clip, using fallback", "clip", clip.name, "error", err)
-	case clip.mp3 != nil:
-		pcm, info, offset, err := clip.segment(maxWarningClipDur)
-		if err == nil {
-			return preparedWarning{pcm: pcm, info: info, label: clip.name, offsetSec: offset}
-		}
-		b.logger.Warnw("failed to decode warning clip, using fallback", "clip", clip.name, "error", err)
+	if w, ok := b.voiceWarning(detectedDogs, stage); ok {
+		return w
 	}
 
 	pcm, info, err := wavToPCM(leaveItSound)
 	if err != nil {
-		b.logger.Warnw("failed to parse fallback warning WAV", "error", err)
+		b.logger.Warnw("failed to parse built-in leave-it WAV", "error", err)
 	}
-	return preparedWarning{pcm: pcm, info: info, label: "fallback"}
+	return preparedWarning{pcm: pcm, info: info, label: "leave_it"}
+}
+
+// voiceWarning assembles a phrase from the owner's voice takes. It reports
+// false when there's no voice library, no phrase can be made from what's
+// recorded, or a clip can't be read.
+func (b *barkMonitor) voiceWarning(detectedDogs []string, stage int) (preparedWarning, bool) {
+	if b.voice == nil || b.phrases == nil {
+		return preparedWarning{}, false
+	}
+	ph, ok := b.phrases.pick(stage, detectedDogs, b.voice.variantCounts())
+	if !ok {
+		return preparedWarning{}, false
+	}
+	if err := b.phrases.save(); err != nil {
+		b.logger.Debugw("could not save phrase history", "error", err)
+	}
+	clips := make([][]byte, len(ph.Lines))
+	for i, line := range ph.Lines {
+		wav, ok := b.voice.variant(line, ph.Variants[i])
+		if !ok {
+			b.logger.Warnw("voice take missing, using built-in warning", "line", line)
+			return preparedWarning{}, false
+		}
+		clips[i] = wav
+	}
+	pcm, info, err := stitchVoice(clips)
+	if err != nil {
+		b.logger.Warnw("could not assemble voice warning, using built-in warning", "phrase", ph.key(), "error", err)
+		return preparedWarning{}, false
+	}
+	return preparedWarning{pcm: pcm, info: info, label: "voice", phrase: ph.key()}, true
+}
+
+// dogsArg reads an optional "dogs" list of strings from a command.
+func dogsArg(cmd map[string]interface{}) ([]string, error) {
+	raw, given := cmd["dogs"]
+	if !given {
+		return nil, nil
+	}
+	list, ok := raw.([]interface{})
+	if !ok {
+		return nil, fmt.Errorf("dogs must be a list of names, got %v", raw)
+	}
+	dogs := make([]string, 0, len(list))
+	for _, d := range list {
+		name, ok := d.(string)
+		if !ok {
+			return nil, fmt.Errorf("dogs must be a list of names, got %v", raw)
+		}
+		dogs = append(dogs, name)
+	}
+	return dogs, nil
+}
+
+// prepareClip decodes one of the built-in test clips by name, for the play_bark_detected command.
+func (b *barkMonitor) prepareClip(clip warningClip) (preparedWarning, error) {
+	switch {
+	case clip.wav != nil:
+		pcm, info, err := wavToPCM(clip.wav)
+		return preparedWarning{pcm: pcm, info: info, label: clip.name}, err
+	case clip.mp3 != nil:
+		pcm, info, offset, err := clip.segment(maxWarningClipDur)
+		return preparedWarning{pcm: pcm, info: info, label: clip.name, offset: offset}, err
+	}
+	return preparedWarning{}, fmt.Errorf("clip %q has no audio", clip.name)
 }
 
 // goodJobSoundFor resolves the session-end sound: a configured per-dog file
@@ -1136,28 +1233,53 @@ func wavToPCM(wav []byte) ([]byte, *rutils.AudioInfo, error) {
 // DoCommand supports manual testing of sounds via the Viam control panel or API.
 // Supported commands:
 //
-//	{"command": "play_bark_detected"} — play a random warning clip section
-//	{"command": "play_bark_detected", "sound": "bugle"} — play a section of a specific clip
+//	{"command": "play_bark_detected"} — play what a session's first warning would play now
+//	{"command": "play_bark_detected", "stage": 2, "dogs": ["oreo"]} — audition a second warning for given dogs
+//	{"command": "play_bark_detected", "sound": "bugle"} — play a section of a built-in test clip
 //	{"command": "play_barking_stopped"} — play the session-end line
 //	{"command": "cancel_warning"} — stop the sound that is playing and keep the rest of this bark session, including its good-job sound, silent
 //	{"command": "say", "text": "...", "volume": 0.5} — play a chime, then speak text; volume (0-1] is optional; returns once playback finishes
+//	{"command": "sync_voice"} — fetch new and re-recorded voice takes now, and drop deleted ones; returns what changed and what's held
+//	{"command": "voice_takes"} — list the voice take lines held on this machine, without syncing
 func (b *barkMonitor) DoCommand(ctx context.Context, cmd map[string]interface{}) (map[string]interface{}, error) {
 	command, _ := cmd["command"].(string)
 	switch command {
 	case "play_bark_detected":
-		clip := pickWarningClip()
 		if name, _ := cmd["sound"].(string); name != "" {
-			var ok bool
-			if clip, ok = warningClipByName(name); !ok {
+			clip, ok := warningClipByName(name)
+			if !ok {
 				return nil, fmt.Errorf("unknown sound %q; available: %v", name, warningClipNames())
 			}
+			w, err := b.prepareClip(clip)
+			if err != nil {
+				return nil, err
+			}
+			go b.playPCM(context.Background(), w.pcm, w.info)
+			return map[string]interface{}{"ok": true, "sound": w.label, "clip_offset_s": math.Round(w.offset*10) / 10}, nil
 		}
-		b.mu.Lock()
-		dogs := b.sessionDogs
-		b.mu.Unlock()
-		w := b.prepareWarning(dogs, clip)
+		stage := 1
+		if v, given := cmd["stage"]; given {
+			if f, ok := v.(float64); !ok || (f != 1 && f != 2) {
+				return nil, fmt.Errorf("stage must be 1 or 2, got %v", v)
+			}
+			stage = int(cmd["stage"].(float64))
+		}
+		dogs, err := dogsArg(cmd)
+		if err != nil {
+			return nil, err
+		}
+		if dogs == nil {
+			b.mu.Lock()
+			dogs = b.sessionDogs
+			b.mu.Unlock()
+		}
+		w := b.prepareWarning(dogs, stage)
 		go b.playPCM(context.Background(), w.pcm, w.info)
-		return map[string]interface{}{"ok": true, "sound": w.label, "clip_offset_s": math.Round(w.offsetSec*10) / 10}, nil
+		out := map[string]interface{}{"ok": true, "sound": w.label}
+		if w.phrase != "" {
+			out["phrase"] = w.phrase
+		}
+		return out, nil
 	case "play_barking_stopped":
 		b.mu.Lock()
 		dogs := b.sessionDogs
@@ -1194,8 +1316,28 @@ func (b *barkMonitor) DoCommand(ctx context.Context, cmd map[string]interface{})
 		}
 		b.playPCM(ctx, announcement(pcm, info, volume), info)
 		return map[string]interface{}{"ok": true}, nil
+	case "sync_voice":
+		if b.voice == nil {
+			return nil, errVoiceUnavailable
+		}
+		res, err := b.voice.sync(ctx)
+		out := b.voice.status()
+		out["downloaded"] = res.Downloaded
+		out["removed"] = res.Removed
+		if len(res.Skipped) > 0 {
+			out["skipped"] = toAny(res.Skipped)
+		}
+		if err != nil {
+			out["error"] = err.Error()
+		}
+		return out, nil
+	case "voice_takes":
+		if b.voice == nil {
+			return nil, errVoiceUnavailable
+		}
+		return b.voice.status(), nil
 	default:
-		return nil, fmt.Errorf("unknown command %q; supported: play_bark_detected, play_barking_stopped, cancel_warning, say", command)
+		return nil, fmt.Errorf("unknown command %q; supported: play_bark_detected, play_barking_stopped, cancel_warning, say, sync_voice, voice_takes", command)
 	}
 }
 
