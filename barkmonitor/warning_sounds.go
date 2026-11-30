@@ -22,11 +22,10 @@ var warningBugleMP3 []byte
 //go:embed sounds/warning_whistle.mp3
 var warningWhistleMP3 []byte
 
-// warningClip is one sound in the warning rotation. name is what gets
-// recorded in the session reading (warning_sound), so it should stay stable
-// once data has been collected under it. Exactly one of mp3 or wav is set.
-// Every clip is a recording, never synthesized speech: the comparison between
-// clips only means something if each one sounds the same every time.
+// warningClip is a built-in test sound, played by name through the
+// play_bark_detected command. Bark sessions don't use these: they warn in the
+// owner's voice (see voice_phrases.go), or with the built-in "leave it"
+// recording when no voice takes are recorded. Exactly one of mp3 or wav is set.
 type warningClip struct {
 	name string
 	// mp3 is a long clip; each play uses a random section of it.
@@ -35,9 +34,7 @@ type warningClip struct {
 	wav []byte
 }
 
-// warningClips is the rotation a bark session picks its warning sound from.
-// Each session picks one at random (see pickWarningClip) and uses it for
-// both warnings, so a session's outcome is attributable to a single sound.
+// warningClips are the built-in test sounds, by name.
 var warningClips = []warningClip{
 	{name: "tinnitus", mp3: warningTinnitusMP3},
 	{name: "bugle", mp3: warningBugleMP3},
@@ -53,13 +50,7 @@ const maxWarningClipDur = 5 * time.Second
 // into the middle of a waveform doesn't produce an audible click.
 const clipFadeDur = 30 * time.Millisecond
 
-// pickWarningClip returns a uniformly random clip from the rotation. Random
-// rather than round-robin so module restarts don't bias toward the first clip.
-func pickWarningClip() warningClip {
-	return warningClips[rand.IntN(len(warningClips))]
-}
-
-// warningClipByName returns the named clip from the rotation, if present.
+// warningClipByName returns the named test clip, if present.
 func warningClipByName(name string) (warningClip, bool) {
 	for _, c := range warningClips {
 		if c.name == name {
@@ -69,7 +60,7 @@ func warningClipByName(name string) (warningClip, bool) {
 	return warningClip{}, false
 }
 
-// warningClipNames lists the rotation's clip names, for error messages.
+// warningClipNames lists the test clips' names, for error messages.
 func warningClipNames() []string {
 	names := make([]string, len(warningClips))
 	for i, c := range warningClips {

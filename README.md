@@ -219,3 +219,49 @@ Response:
 ### Limits
 
 `privacy-cam` controls only its own device. A shell service, or another camera component configured on the same device, can still open it directly.
+
+## Voice takes (bark-monitor)
+
+The companion app's Voice page records lines in the owner's voice and uploads each take to the organization's Viam data, tagged `voice-recording` and `voice-line:<line id>`. `bark-monitor` keeps a local copy of the 3 newest takes of each line in `$VIAM_MODULE_DATA/voice-takes/<line id>/`, so the takes can be played without a network round trip. Several takes of a line are kept as variants, so the same words don't always sound identical.
+
+- **When it syncs:** at startup, every 10 minutes, and whenever the app sends `sync_voice` after a recording session.
+- **What it fetches:** only takes uploaded for this machine part. A new take of a line becomes its newest variant and pushes out the oldest beyond 3; a line deleted in the app is removed from the machine on the next sync.
+- **Failures:** if a download fails, the previous local copy stays and the take is retried on the next sync. Takes whose line id isn't lowercase letters, digits and hyphens are skipped, so a tag can never write outside the directory.
+- **Requirements:** the `VIAM_API_KEY`, `VIAM_API_KEY_ID` and part id environment variables that viam-server gives modules. Without them, voice takes are unavailable and the commands below return an error.
+
+### Warnings in the owner's voice
+
+Each warning is assembled from recorded lines and chosen for novelty, because a dog stops reacting to a sound it hears too often.
+
+- **Templates:** the first warning is one of `[name!] [warning]`, `[warning]`, `[warning] [, name.]` or `[name!] [talking line]`. The second is firmer: `[name!] [firm]`, `[firm]`, `[firm] [, name.]`, `[talking line] [, name.]` or `[name!] [warning] [firm]`. Warning lines are `warn-*`, firm lines `firm-*`, talking lines `talk-*`.
+- **Who it addresses:** the dog's own name when exactly one dog was identified and its name is recorded; "Pup" or "Buddy" for one dog it can't name; "Pups", "Both of you" or "You guys" for several. Names use the calling tone at the start and the end-of-sentence tone at the end.
+- **Novelty:** templates and lines are weighted by how recently they played. The exact same phrase never repeats within 10 warnings, the opening word avoids repeating the previous warning's, and a line's variant alternates. This history is saved to `phrase-history.json` next to the takes after every warning, so it survives restarts.
+- **Stitching:** clips are matched in loudness, faded at the edges, and joined with a 0.15 s pause.
+- **Fallbacks:** a configured `warning_sound_path` or `dog_warning_sounds` file still takes priority. When no phrase can be made (nothing recorded yet, no lines for that warning, or a take can't be read), the warning plays the built-in "leave it" recording. The built-in sound effects are no longer part of sessions.
+- **Session readings:** `warning_sound` is `voice`, `custom` or `leave_it`, and `warn1_phrase` / `warn2_phrase` name the phrase played, such as `w1-name-warn:dog-oreo-call+warn-quiet`.
+
+### DoCommand
+
+```json
+{"command": "sync_voice"}
+```
+
+Fetches new and re-recorded takes now and drops deleted ones. Returns what changed and what's held:
+
+```json
+{"downloaded": 2, "removed": 0, "count": 14, "lines": ["dog-oreo-call", "warn-quiet"], "dir": "/root/.viam/module-data/.../voice-takes", "last_sync": "2026-11-30T18:00:00Z"}
+```
+
+`error` is included when some takes couldn't be fetched, and `skipped` lists takes ignored for an unusable line id.
+
+```json
+{"command": "voice_takes"}
+```
+
+Lists what's held, in the same shape, without syncing.
+
+```json
+{"command": "play_bark_detected", "stage": 2, "dogs": ["oreo"]}
+```
+
+Plays what a warning would play right now and returns it, for example `{"sound": "voice", "phrase": "w2-name-firm:dog-oreo-call+firm-thats-enough"}`. `stage` (1 or 2) and `dogs` are optional. Each call counts toward the novelty history, like a real warning. `{"command": "play_bark_detected", "sound": "bugle"}` still plays a built-in test sound by name.

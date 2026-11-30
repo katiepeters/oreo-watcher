@@ -47,16 +47,14 @@ func TestWarningClipByName(t *testing.T) {
 	}
 }
 
-// Every rotation clip must be playable as itself on a machine with no TTS
-// engine, so each session's warning_sound label names what was really heard.
-func TestEveryRotationClipPlaysAsItselfWithoutSpeech(t *testing.T) {
-	previous := piperDir
-	piperDir = t.TempDir()
-	t.Cleanup(func() { piperDir = previous })
-
+// Every test clip must play as itself, so play_bark_detected reports what was really heard.
+func TestEveryTestClipPlaysAsItself(t *testing.T) {
 	b := &barkMonitor{logger: logging.NewTestLogger(t)}
 	for _, clip := range warningClips {
-		w := b.prepareWarning([]string{"oreo"}, clip)
+		w, err := b.prepareClip(clip)
+		if err != nil {
+			t.Fatalf("clip %q: %v", clip.name, err)
+		}
 		if w.label != clip.name {
 			t.Errorf("clip %q played as %q", clip.name, w.label)
 		}
