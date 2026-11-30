@@ -35,6 +35,9 @@ const (
 	// repeatWindow is how long an identical advert without a packet ID is
 	// treated as a rebroadcast of the same press rather than a new one.
 	repeatWindow = 3 * time.Second
+	// carryoverWindow is how long after a press the remote may still list that
+	// button as pressed in the advert for a different button.
+	carryoverWindow = 5 * time.Second
 )
 
 // buttonModes maps a remote button number to the mode it selects.
@@ -118,6 +121,7 @@ type modeButton struct {
 	lastHeard    time.Time
 	battery      *uint8
 	lastButton   int
+	pressedAt    map[int]time.Time // when each button was last listed as pressed
 	lastPressAt  time.Time
 	scanErr      error
 	discovered   map[string]struct{}
@@ -169,6 +173,7 @@ func newWithSource(name resource.Name, address string, modeCtrl, speaker command
 		retryDelay: defaultRetryDelay,
 		volume:     1,
 		discovered: map[string]struct{}{},
+		pressedAt:  map[int]time.Time{},
 	}
 }
 
@@ -260,18 +265,40 @@ func (mb *modeButton) handleAdvert(a advert) {
 			pressed = append(pressed, i+1)
 		}
 	}
-	if len(pressed) != 1 {
-		if len(pressed) > 1 {
-			mb.logger.Infow("ignoring simultaneous button presses", "buttons", pressed)
+	fresh := freshPresses(pressed, mb.pressedAt, now)
+	for _, button := range pressed {
+		mb.pressedAt[button] = now
+	}
+	if len(fresh) != 1 {
+		if len(fresh) > 1 {
+			mb.logger.Warnw("ignoring button presses: more than one button was pressed at once, so the intent is unclear", "buttons", fresh)
 		}
 		return
 	}
-	mb.lastButton, mb.lastPressAt = pressed[0], now
+	mb.lastButton, mb.lastPressAt = fresh[0], now
 	select {
-	case mb.presses <- pressed[0]:
+	case mb.presses <- fresh[0]:
 	default:
-		mb.logger.Warnw("dropping button press: earlier presses are still being handled", "button", pressed[0])
+		mb.logger.Warnw("dropping button press: earlier presses are still being handled", "button", fresh[0])
 	}
+}
+
+// freshPresses picks out which of the buttons an advert lists as pressed are
+// new. When two buttons are pressed a couple of seconds apart, the remote's
+// advert for the second still lists the first, so with several listed, any
+// that were already listed within carryoverWindow are carry-over. A lone
+// button is always fresh: pressing the same button again is a real press.
+func freshPresses(pressed []int, pressedAt map[int]time.Time, now time.Time) []int {
+	if len(pressed) <= 1 {
+		return pressed
+	}
+	var fresh []int
+	for _, button := range pressed {
+		if last, seen := pressedAt[button]; !seen || now.Sub(last) > carryoverWindow {
+			fresh = append(fresh, button)
+		}
+	}
+	return fresh
 }
 
 // press performs a button's action and returns its outcome: the mode that was
