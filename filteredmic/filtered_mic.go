@@ -15,6 +15,8 @@ import (
 	"go.viam.com/rdk/logging"
 	"go.viam.com/rdk/resource"
 	rutils "go.viam.com/rdk/utils"
+
+	"github.com/katie-viam/oreo-watcher/micclock"
 )
 
 // CapturedAudio holds the chunks from a completed audio capture.
@@ -70,10 +72,13 @@ type filteredMic struct {
 	resource.AlwaysRebuild
 	resource.TriviallyCloseable
 
-	underlyingMic        audioin.AudioIn
+	underlyingMic        *micclock.Mic
 	minDB                float64
 	maxConsecutiveErrors int
 	logger               logging.Logger
+	now                  func() time.Time
+	// restartServer is the last resort for a microphone that keeps failing.
+	restartServer func()
 
 	mu                sync.Mutex
 	slots             map[resource.Name]*CapturedAudio
@@ -107,10 +112,12 @@ func newFilteredMic(ctx context.Context, deps resource.Dependencies, conf resour
 
 	return &filteredMic{
 		Named:                conf.ResourceName().AsNamed(),
-		underlyingMic:        mic,
+		underlyingMic:        micclock.New(mic),
 		minDB:                minDB,
 		maxConsecutiveErrors: maxErrs,
 		logger:               logger,
+		now:                  time.Now,
+		restartServer:        terminateViamServer,
 		slots:                make(map[resource.Name]*CapturedAudio),
 	}, nil
 }
@@ -123,7 +130,7 @@ func (f *filteredMic) GetAudio(
 	extra map[string]interface{},
 ) (chan *audioin.AudioChunk, error) {
 	f.mu.Lock()
-	muted := time.Now().Before(f.muteUntil)
+	muted := f.now().Before(f.muteUntil)
 	f.mu.Unlock()
 	if muted {
 		return nil, data.ErrNoCaptureToStore
@@ -133,7 +140,7 @@ func (f *filteredMic) GetAudio(
 	// If we passed previousTimestampNs from the data manager, it would go stale whenever
 	// ErrNoCaptureToStore is returned (the data manager only advances it on successful captures),
 	// eventually falling outside the mic's 30-second rolling buffer.
-	freshTimestamp := time.Now().UnixNano() - int64(float64(durationSeconds)*float64(time.Second)) - int64(time.Second)
+	freshTimestamp := f.now().UnixNano() - int64(float64(durationSeconds)*float64(time.Second)) - int64(time.Second)
 	audioChan, err := f.underlyingMic.GetAudio(ctx, codec, durationSeconds, freshTimestamp, extra)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -145,9 +152,8 @@ func (f *filteredMic) GetAudio(
 		f.mu.Unlock()
 		f.logger.Debugw("underlying mic GetAudio error", "error", err, "consecutive", n)
 		if n >= f.maxConsecutiveErrors {
-			f.logger.Errorw("mic appears stuck — restarting viam-server", "consecutive_errors", n)
-			// Signal viam-server (our parent process) to exit; viam-agent will restart it.
-			syscall.Kill(os.Getppid(), syscall.SIGTERM)
+			f.logger.Errorw("mic appears stuck — restarting viam-server", "consecutive_errors", n, "error", err)
+			f.restartServer()
 		}
 		return nil, data.ErrNoCaptureToStore
 	}
@@ -185,7 +191,7 @@ func (f *filteredMic) GetAudio(
 		collected := []*audioin.AudioChunk{firstChunk}
 		defer func() {
 			close(outChan)
-			capture := &CapturedAudio{Chunks: collected, DB: db, CapturedAt: time.Now()}
+			capture := &CapturedAudio{Chunks: collected, DB: db, CapturedAt: f.now()}
 			f.mu.Lock()
 			for name := range f.slots {
 				f.slots[name] = capture
@@ -213,13 +219,19 @@ func (f *filteredMic) GetAudio(
 	return outChan, nil
 }
 
+// terminateViamServer signals viam-server (this module's parent process) to
+// exit; viam-agent then starts it again.
+func terminateViamServer() {
+	syscall.Kill(os.Getppid(), syscall.SIGTERM)
+}
+
 // Mute suppresses capture for dur. Safe to call concurrently; extends any
 // existing mute window rather than shortening it.
 //
 // TODO: remove this workaround once the bark classifier is retrained to not
 // mistake the warning/good-job clips themselves for a bark.
 func (f *filteredMic) Mute(dur time.Duration) {
-	until := time.Now().Add(dur)
+	until := f.now().Add(dur)
 	f.mu.Lock()
 	if until.After(f.muteUntil) {
 		f.muteUntil = until

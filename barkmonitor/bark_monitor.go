@@ -26,6 +26,7 @@ import (
 
 	filteredmic "github.com/katie-viam/oreo-watcher/filteredmic"
 	"github.com/katie-viam/oreo-watcher/inferencetiming"
+	"github.com/katie-viam/oreo-watcher/micclock"
 	"github.com/katie-viam/oreo-watcher/modestate"
 	spectrogramcam "github.com/katie-viam/oreo-watcher/spectrogramcam"
 )
@@ -145,7 +146,7 @@ type barkMonitor struct {
 	visSvc           vision.Service
 	classifierCamera string
 	recordingDir     string
-	recordingMic     audioin.AudioIn   // raw mic for continuous session recording; nil if not configured
+	recordingMic     *micclock.Mic     // raw mic for continuous session recording; nil if not configured
 	speaker          audioout.AudioOut // audio_out component for playing sounds; nil if not configured
 	videoServices    []namedVideoSvc   // video services to clip during sessions
 	// sessionCamerasAllowed records whether cameras were allowed when the
@@ -253,16 +254,17 @@ func newBarkMonitor(ctx context.Context, deps resource.Dependencies, conf resour
 		return nil, fmt.Errorf("dependency %q is not a vision service", cfg.VisionService)
 	}
 
-	var recordingMic audioin.AudioIn
+	var recordingMic *micclock.Mic
 	if cfg.RecordingMic != "" {
 		micDep, ok := deps[audioin.Named(cfg.RecordingMic)]
 		if !ok {
 			return nil, fmt.Errorf("recording_mic %q not found in dependencies", cfg.RecordingMic)
 		}
-		recordingMic, ok = micDep.(audioin.AudioIn)
+		rawMic, ok := micDep.(audioin.AudioIn)
 		if !ok {
 			return nil, fmt.Errorf("dependency %q is not an audio_in component", cfg.RecordingMic)
 		}
+		recordingMic = micclock.New(rawMic)
 	}
 
 	var speaker audioout.AudioOut
