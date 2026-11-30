@@ -418,3 +418,51 @@ func TestButtonFourCancelsWithoutTouchingTheMode(t *testing.T) {
 	}
 	h.expectSpoken(t, cancelled)
 }
+
+// payloadPressing builds an advert listing every given button as pressed.
+func payloadPressing(packetID byte, buttons ...int) []byte {
+	data := payload(packetID, 0, bthome.ButtonNone)
+	for _, b := range buttons {
+		data[len(data)-2*(4-b)-1] = byte(bthome.ButtonPress)
+	}
+	return data
+}
+
+// Seen on the machine: button 4 then button 3 two seconds later arrives as an
+// advert for 4, then an advert listing both 3 and 4.
+func TestSecondButtonIsHandledWhenAdvertStillListsTheFirst(t *testing.T) {
+	h := newHarness(t, remoteAddr)
+	h.send(remoteAddr, payloadPressing(1, 4))
+	h.expectSpoken(t, cancelled)
+	h.send(remoteAddr, payloadPressing(2, 3, 4))
+	h.expectSpoken(t, "Switched to away mode")
+	if got := h.ctrl.current(); got != "away" {
+		t.Fatalf("mode = %q, want away", got)
+	}
+}
+
+func TestFreshPresses(t *testing.T) {
+	now := time.Now()
+	recently := now.Add(-2 * time.Second)
+	longAgo := now.Add(-time.Minute)
+	for _, tc := range []struct {
+		name      string
+		pressed   []int
+		pressedAt map[int]time.Time
+		want      []int
+	}{
+		{"nothing pressed", nil, nil, nil},
+		{"one button", []int{3}, nil, []int{3}},
+		{"same button again right away is a real press", []int{3}, map[int]time.Time{3: recently}, []int{3}},
+		{"second button with the first carried over", []int{3, 4}, map[int]time.Time{4: recently}, []int{3}},
+		{"two buttons with no recent history are ambiguous", []int{3, 4}, nil, []int{3, 4}},
+		{"an old press is not carry-over", []int{3, 4}, map[int]time.Time{4: longAgo}, []int{3, 4}},
+		{"both already listed recently", []int{3, 4}, map[int]time.Time{3: recently, 4: recently}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := freshPresses(tc.pressed, tc.pressedAt, now); !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("got %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
